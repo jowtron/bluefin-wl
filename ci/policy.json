@@ -1,0 +1,12 @@
+{
+  "default": [{"type": "reject"}],
+  "transports": {
+    "docker": {
+      "ghcr.io/ublue-os": [{
+        "type": "sigstoreSigned",
+        "keyPaths": ["/etc/ublue-ci/ublue-os.pub", "/etc/ublue-ci/ublue-os-backup.pub"],
+        "signedIdentity": {"type": "matchRepository"}
+      }]
+    }
+  }
+}

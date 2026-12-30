@@ -1,0 +1,110 @@
+name: Build image
+
+on:
+  schedule:
+    - cron: '17 16 * * *'
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', last-build.json]
+  workflow_dispatch:
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  BASE_REPO: ghcr.io/ublue-os/bluefin
+  BASE_TAG: stable
+  AKMODS_REPO: ghcr.io/ublue-os/akmods
+  IMAGE: ghcr.io/jowtron/bluefin-wl
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      digest: ${{ steps.check.outputs.digest }}
+      kernel: ${{ steps.check.outputs.kernel }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: check
+        run: |
+          set -euo pipefail
+          skopeo inspect --no-tags "docker://$BASE_REPO:$BASE_TAG" > base.json
+          digest=$(jq -er .Digest base.json)
+          last=$(jq -r .base_digest last-build.json 2>/dev/null || true)
+          build=true
+          if [[ $GITHUB_EVENT_NAME == schedule && $digest == "$last" ]]; then build=false; fi
+          {
+            echo "build=$build"
+            echo "digest=$digest"
+            echo "kernel=$(jq -er '.Labels["ostree.linux"]' base.json)"
+            echo "version=$(jq -er '.Labels["org.opencontainers.image.version"]' base.json)"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      packages: write
+    env:
+      BASE_DIGEST: ${{ needs.check.outputs.digest }}
+      KERNEL: ${{ needs.check.outputs.kernel }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Pull and verify base image and driver
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /etc/ublue-ci
+          sudo cp ci/*.pub /etc/ublue-ci/
+          sudo cp ci/ublue-os.yaml /etc/containers/registries.d/
+          sudo cp ci/policy.json /etc/containers/policy.json
+
+          fedora=$(sed -E 's/.*\.fc([0-9]+)\..*/\1/' <<<"$KERNEL")
+          akmods_digest=$(skopeo inspect --no-tags --format '{{.Digest}}' \
+            "docker://$AKMODS_REPO:main-$fedora-$KERNEL")
+          echo "BASE=$BASE_REPO@$BASE_DIGEST" >> "$GITHUB_ENV"
+          echo "AKMODS=$AKMODS_REPO@$akmods_digest" >> "$GITHUB_ENV"
+
+          sudo podman pull -q "$AKMODS_REPO@$akmods_digest"
+          sudo podman pull -q "$BASE_REPO@$BASE_DIGEST"
+
+      - name: Build
+        run: |
+          sudo podman build --pull=never \
+            --build-arg BASE="$BASE" --build-arg AKMODS="$AKMODS" \
+            --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.title=bluefin-wl \
+            -t "$IMAGE:latest" -t "$IMAGE:$VERSION" .
+
+      - name: Push
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+          sudo podman push -q "$IMAGE:$VERSION"
+          sudo podman push -q "$IMAGE:latest"
+
+      # Remembers what was built. The commit also counts as repo activity, which
+      # stops GitHub disabling the schedule after 60 quiet days.
+      - name: Record build
+        run: |
+          set -euo pipefail
+          jq -n --arg d "$BASE_DIGEST" --arg k "$KERNEL" --arg v "$VERSION" \
+            '{version: $v, kernel: $k, base_digest: $d}' > last-build.json
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add last-build.json
+          git diff --cached --quiet || { git commit -m "Built $VERSION"; git pull --rebase; git push; }
